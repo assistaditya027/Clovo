@@ -5,11 +5,12 @@ import { REFRESH_TTL_SECONDS } from '../utils/jwt.js';
 import userModel from '../models/userModel.js';
 
 const OAUTH_CODE_TTL_SECONDS = 60;
+const DEFAULT_REFRESH_GRACE_MS = Number(process.env.REFRESH_REUSE_GRACE_MS ?? 10000);
 
 export const saveRefreshSession = async ({ jti, familyId, userId, role, tv }) => {
   await cacheStore.setJson(
     `rt:${jti}`,
-    { userId, familyId, role, tv, used: false },
+    { userId, familyId, role, tv, used: false, usedAt: 0, graceCount: 0 },
     REFRESH_TTL_SECONDS,
   );
 };
@@ -24,9 +25,14 @@ export const isRefreshFamilyRevoked = async (familyId) => {
 
 /**
  * Validates and consumes a refresh token JTI for rotation.
- * If an already-used JTI is replayed, revokes the entire token family (theft detection).
+ * Allows a short concurrent/fast-F5 grace window (default 10s, max 2 retries)
+ * so aborted browser reloads don't log users out, while later replay revokes the family.
  */
-export const consumeRefreshSession = async (jti, familyId) => {
+export const consumeRefreshSession = async (
+  jti,
+  familyId,
+  { graceMs = DEFAULT_REFRESH_GRACE_MS } = {},
+) => {
   if (await isRefreshFamilyRevoked(familyId)) {
     return { valid: false, reason: 'family_revoked' };
   }
@@ -38,13 +44,31 @@ export const consumeRefreshSession = async (jti, familyId) => {
   }
 
   if (session.used) {
+    const withinGrace =
+      graceMs > 0 &&
+      session.usedAt > 0 &&
+      Date.now() - session.usedAt < graceMs &&
+      (session.graceCount || 0) < 2;
+
+    if (withinGrace) {
+      await cacheStore.setJson(
+        key,
+        { ...session, graceCount: (session.graceCount || 0) + 1 },
+        REFRESH_TTL_SECONDS,
+      );
+      return { valid: true, session, grace: true };
+    }
+
     await revokeRefreshFamily(familyId);
     return { valid: false, reason: 'reuse_detected' };
   }
 
-  // Mark old JTI as used (short grace/audit window) instead of silent delete so reuse is detected
-  await cacheStore.setJson(key, { ...session, used: true }, REFRESH_TTL_SECONDS);
-  return { valid: true, session };
+  await cacheStore.setJson(
+    key,
+    { ...session, used: true, usedAt: Date.now(), graceCount: 0 },
+    REFRESH_TTL_SECONDS,
+  );
+  return { valid: true, session, grace: false };
 };
 
 export const blockAccessToken = async (jti, expEpochSeconds) => {

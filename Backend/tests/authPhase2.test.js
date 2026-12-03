@@ -72,8 +72,8 @@ test('refresh token rotation revokes entire family on token reuse', async () => 
     tv: rt2.tv,
   });
 
-  // Attacker replays rt1 -> triggers reuse detection and revokes family
-  const replay = await consumeRefreshSession(rt1.jti, rt1.familyId);
+  // Attacker replays rt1 after grace window -> triggers reuse detection and revokes family
+  const replay = await consumeRefreshSession(rt1.jti, rt1.familyId, { graceMs: 0 });
   assert.equal(replay.valid, false);
   assert.equal(replay.reason, 'reuse_detected');
 
@@ -81,6 +81,28 @@ test('refresh token rotation revokes entire family on token reuse', async () => 
   const afterRevoke = await consumeRefreshSession(rt2.jti, rt2.familyId);
   assert.equal(afterRevoke.valid, false);
   assert.equal(afterRevoke.reason, 'family_revoked');
+});
+
+test('fast refresh within grace window does not revoke active session', async () => {
+  cacheStore.clearMemory();
+  const user = { _id: '65a222222222222222222299', role: 'admin', tokenVersion: 0 };
+  const rt1 = createRefreshToken(user);
+  await saveRefreshSession({
+    jti: rt1.jti,
+    familyId: rt1.familyId,
+    userId: rt1.id,
+    role: rt1.role,
+    tv: rt1.tv,
+  });
+
+  const first = await consumeRefreshSession(rt1.jti, rt1.familyId);
+  assert.equal(first.valid, true);
+  assert.equal(first.grace, false);
+
+  // Simulated fast F5 before Set-Cookie finished committing
+  const fastRetry = await consumeRefreshSession(rt1.jti, rt1.familyId);
+  assert.equal(fastRetry.valid, true);
+  assert.equal(fastRetry.grace, true);
 });
 
 test('RBAC blocks customer tokens from admin endpoints and allows admin tokens', async () => {
