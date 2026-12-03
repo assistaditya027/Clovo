@@ -15,11 +15,26 @@ const purgeIfExpired = (key) => {
   return entry;
 };
 
+export const normalizeRedisUrl = (raw) => {
+  let url = String(raw || '').trim();
+  if (url.startsWith('REDIS_URL=')) {
+    url = url.slice('REDIS_URL='.length).trim();
+  }
+  if (
+    (url.startsWith('"') && url.endsWith('"')) ||
+    (url.startsWith("'") && url.endsWith("'"))
+  ) {
+    url = url.slice(1, -1).trim();
+  }
+  return url;
+};
+
 export const initRedis = () => {
-  const url = process.env.REDIS_URL;
+  const url = normalizeRedisUrl(process.env.REDIS_URL);
   if (!url || redisClient) return redisClient;
 
   redisClient = new Redis(url, {
+    family: 0,
     maxRetriesPerRequest: 2,
     enableReadyCheck: true,
     retryStrategy: (times) => Math.min(times * 200, 5000),
@@ -140,7 +155,7 @@ export const cacheStore = {
 
   async ping() {
     const r = activeRedis();
-    if (!process.env.REDIS_URL) return { mode: 'memory', ok: true };
+    if (!normalizeRedisUrl(process.env.REDIS_URL)) return { mode: 'memory', ok: true };
     if (!r) return { mode: 'redis', ok: false };
     try {
       const pong = await r.ping();

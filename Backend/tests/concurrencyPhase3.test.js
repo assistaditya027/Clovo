@@ -4,7 +4,12 @@ import crypto from 'node:crypto';
 import { createApp } from '../app.js';
 import { canTransitionStatus } from '../services/orderLifecycle.js';
 import { timingSafeEqualHex } from '../controllers/orderController.js';
-import { bumpProductCacheVersion, cacheStore, getProductCacheVersion } from '../config/cache.js';
+import {
+  bumpProductCacheVersion,
+  cacheStore,
+  getProductCacheVersion,
+  normalizeRedisUrl,
+} from '../config/cache.js';
 import { drainTasks, enqueueTask } from '../services/taskQueue.js';
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'phase3-test-secret-key';
@@ -62,6 +67,17 @@ test('bumpProductCacheVersion increments version in O(1)', async () => {
   await bumpProductCacheVersion();
   const v2 = await getProductCacheVersion();
   assert.notEqual(v1, v2);
+});
+
+test('normalizeRedisUrl strips accidental REDIS_URL= prefix and quotes', () => {
+  assert.equal(
+    normalizeRedisUrl('REDIS_URL="rediss://default:pass@host.upstash.io:6379"'),
+    'rediss://default:pass@host.upstash.io:6379',
+  );
+  assert.equal(
+    normalizeRedisUrl("  'rediss://default:pass@host.upstash.io:6379'  "),
+    'rediss://default:pass@host.upstash.io:6379',
+  );
 });
 
 test('enqueueTask retries transient failures and drainTasks waits for completion', async () => {
