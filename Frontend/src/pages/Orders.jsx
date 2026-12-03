@@ -40,7 +40,7 @@ const Orders = () => {
             allOrderItem.push(item);
           });
         });
-        setOrderData(allOrderItem.reverse());
+        setOrderData(allOrderItem);
       }
     } catch (error) {
       console.warn(error);

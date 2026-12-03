@@ -1,10 +1,28 @@
 import { useContext, useState, useEffect, useRef, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
 import { ShopContext } from '../context/ShopContext';
-import { assets } from '../assets/assets';
+import {
+  assets,
+  ProductIcon1,
+  ProductIcon2,
+  ProductIcon3,
+  ProductIcon4,
+  ProductIcon5,
+  ProductIcon6,
+  ProductIcon7,
+  ProductIcon8,
+  ProductIcon9,
+  ProductIcon10,
+  ProductIcon11,
+  ProductIcon12,
+  ProductIcon13,
+  ProductIcon14,
+  ProductIcon15,
+  ProductIcon16,
+  ProductIcon17,
+} from '../assets/assets';
 import RelatedProducts from '../components/RelatedProducts';
 import { buildCloudinarySrcSet, transformCloudinaryUrl } from '../utils/cloudinary';
-import { ProductIcon1, ProductIcon2, ProductIcon3, ProductIcon4, ProductIcon5, ProductIcon6, ProductIcon7, ProductIcon8, ProductIcon9, ProductIcon10, ProductIcon11, ProductIcon12, ProductIcon13, ProductIcon14, ProductIcon15, ProductIcon16, ProductIcon17 } from '../assets/assets';
 
 const LOW_STOCK = 5;
 

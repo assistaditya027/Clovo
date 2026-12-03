@@ -1,19 +1,35 @@
 import mongoose from 'mongoose';
 
-const userSchemema = new mongoose.Schema(
+const userSchema = new mongoose.Schema(
   {
     name: {
       type: String,
       required: true,
+      trim: true,
     },
     email: {
       type: String,
       required: true,
       unique: true,
+      lowercase: true,
+      trim: true,
     },
     password: {
       type: String,
       required: true,
+    },
+    role: {
+      type: String,
+      enum: ['customer', 'admin'],
+      default: 'customer',
+    },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
     },
     avatar: {
       type: String,
@@ -44,6 +60,6 @@ const userSchemema = new mongoose.Schema(
   { minimize: false, timestamps: true },
 );
 
-const userModel = mongoose.models.user || mongoose.model('user', userSchemema);
+const userModel = mongoose.models.user || mongoose.model('user', userSchema);
 
 export default userModel;

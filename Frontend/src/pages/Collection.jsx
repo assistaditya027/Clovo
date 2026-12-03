@@ -721,7 +721,6 @@ const Collection = () => {
                   const comparePrice = Number(item.comparePrice) || 0;
                   const hasDiscount = comparePrice > price;
                   const discountPct = hasDiscount ? Math.round((1 - price / comparePrice) * 100) : 0;
-                  const savings = hasDiscount ? comparePrice - price : 0;
                   
                   return view === 'list' ? (
                     <div key={index} className="flex flex-col sm:flex-row gap-4 border border-gray-100 dark:border-gray-800 p-3 hover:border-gray-300 dark:hover:border-gray-600 transition-colors relative">

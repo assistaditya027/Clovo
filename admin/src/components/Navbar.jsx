@@ -1,11 +1,22 @@
 import { useState } from 'react';
+import axios from 'axios';
 import { assets } from '../assets/assets';
+import { backendUrl } from '../App';
 
-const Navbar = ({ setToken }) => {
+const Navbar = ({ setToken, token }) => {
   const [confirming, setConfirming] = useState(false);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     if (confirming) {
+      try {
+        await axios.post(
+          `${backendUrl}/api/user/admin/logout`,
+          {},
+          { withCredentials: true, headers: token ? { token } : undefined },
+        );
+      } catch {
+        // ignore network errors on logout
+      }
       setToken('');
     } else {
       setConfirming(true);

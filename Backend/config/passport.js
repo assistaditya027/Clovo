@@ -16,10 +16,28 @@ const fallbackName = (email, profile) => {
   return 'User';
 };
 
+const extractVerifiedEmail = (provider, profile) => {
+  const emails = Array.isArray(profile?.emails) ? profile.emails : [];
+  if (provider === 'google') {
+    const emailVerified = profile?._json?.email_verified;
+    if (emailVerified === false) return null;
+    const primary = emails.find((e) => e.verified !== false) || emails[0];
+    return primary?.value || null;
+  }
+
+  // GitHub: only trust verified emails when verification metadata is provided
+  const verifiedEntry = emails.find((e) => e.verified === true);
+  if (verifiedEntry?.value) return verifiedEntry.value;
+  if (emails.length > 0 && emails[0].verified === undefined) {
+    return emails[0].value;
+  }
+  return null;
+};
+
 const findOrCreateOAuthUser = async ({ provider, providerId, email, name, avatar }) => {
   const normalizedEmail = normalizeEmail(email);
   if (!normalizedEmail) {
-    const error = new Error('Email not available from provider');
+    const error = new Error('Verified email not available from provider');
     error.code = 'OAUTH_EMAIL_MISSING';
     throw error;
   }
@@ -30,6 +48,7 @@ const findOrCreateOAuthUser = async ({ provider, providerId, email, name, avatar
   if (user) {
     user.oauth = user.oauth || {};
     user.oauth.lastLoginProvider = provider;
+    user.emailVerified = true;
     if (avatar && !user.avatar) user.avatar = avatar;
     if (name && !user.name) user.name = name;
     await user.save();
@@ -38,6 +57,14 @@ const findOrCreateOAuthUser = async ({ provider, providerId, email, name, avatar
 
   user = await userModel.findOne({ email: normalizedEmail });
   if (user) {
+    // Prevent OAuth pre-hijacking: if an attacker pre-created an unverified password account
+    // with this email before the real owner signed in via OAuth, rotate password & tokens.
+    if (!user.emailVerified) {
+      const salt = await bcrypt.genSalt(12);
+      user.password = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), salt);
+      user.tokenVersion = (user.tokenVersion || 0) + 1;
+    }
+    user.emailVerified = true;
     user.oauth = user.oauth || {};
     if (provider === 'google' && !user.oauth.googleId) user.oauth.googleId = providerId;
     if (provider === 'github' && !user.oauth.githubId) user.oauth.githubId = providerId;
@@ -49,13 +76,14 @@ const findOrCreateOAuthUser = async ({ provider, providerId, email, name, avatar
   }
 
   const randomPassword = crypto.randomBytes(32).toString('hex');
-  const salt = await bcrypt.genSalt(10);
+  const salt = await bcrypt.genSalt(12);
   const hashedPassword = await bcrypt.hash(randomPassword, salt);
 
   const newUser = new userModel({
     name: name || fallbackName(normalizedEmail, null),
     email: normalizedEmail,
     password: hashedPassword,
+    emailVerified: true,
     avatar: avatar || '',
     oauth: {
       googleId: provider === 'google' ? providerId : '',
@@ -80,9 +108,9 @@ const configurePassport = (passport) => {
           clientSecret: googleClientSecret,
           callbackURL: googleCallbackUrl,
         },
-        async (accessToken, refreshToken, profile, done) => {
+        async (_accessToken, _refreshToken, profile, done) => {
           try {
-            const email = profile?.emails?.[0]?.value;
+            const email = extractVerifiedEmail('google', profile);
             const name = fallbackName(email, profile);
             const avatar = profile?.photos?.[0]?.value || '';
             const user = await findOrCreateOAuthUser({
@@ -115,9 +143,9 @@ const configurePassport = (passport) => {
           clientSecret: githubClientSecret,
           callbackURL: githubCallbackUrl,
         },
-        async (accessToken, refreshToken, profile, done) => {
+        async (_accessToken, _refreshToken, profile, done) => {
           try {
-            const email = profile?.emails?.[0]?.value;
+            const email = extractVerifiedEmail('github', profile);
             const name = fallbackName(email, profile);
             const avatar = profile?.photos?.[0]?.value || '';
             const user = await findOrCreateOAuthUser({

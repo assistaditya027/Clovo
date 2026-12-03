@@ -6,11 +6,9 @@ registerSW({
   immediate: true,
   onOfflineReady() {
     // App is fully cached and ready to work offline
-    console.log('[PWA] App ready to work offline');
   },
   onNeedRefresh() {
     // New version available — auto-update is on so this just fires silently
-    console.log('[PWA] New version available, updating…');
   },
 });
 
@@ -27,20 +25,6 @@ if (typeof window !== 'undefined') {
     setTimeout(() => {
       window.location.replace(url);
     }, 240);
-  }
-
-  // Real connectivity check — avoids captive portal false positives
-  async function isReallyOnline() {
-    try {
-      const res = await fetch('https://www.gstatic.com/generate_204', {
-        method: 'HEAD',
-        cache:  'no-store',
-        signal: AbortSignal.timeout(5000),
-      });
-      return res.status === 204 || res.ok;
-    } catch {
-      return false;
-    }
   }
 
   // Go offline → redirect to offline.html

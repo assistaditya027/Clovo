@@ -4,6 +4,11 @@ import {
   registerUser,
   loginUser,
   adminLogin,
+  refreshUserSession,
+  refreshAdminSession,
+  logoutUser,
+  logoutAdmin,
+  exchangeOAuthCode,
   getProfile,
   updateProfile,
   changePassword,
@@ -11,7 +16,18 @@ import {
   resetPassword,
 } from '../controllers/userController.js';
 import authUser from '../middleware/auth.js';
-import { createToken } from '../utils/jwt.js';
+import { authLimiter } from '../middleware/security.js';
+import { validate } from '../middleware/validate.js';
+import {
+  registerSchema,
+  loginSchema,
+  updateProfileSchema,
+  changePasswordSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
+  oauthExchangeSchema,
+} from '../validation/schemas.js';
+import { createOAuthCode } from '../services/sessionStore.js';
 
 const userRouter = express.Router();
 
@@ -62,34 +78,59 @@ const finishOAuth = (provider) => (req, res, next) => {
   const base = frontendBase(req);
   const redirect = getRedirectFromState(req);
 
-  return passport.authenticate(provider, { session: false }, (err, user) => {
+  return passport.authenticate(provider, { session: false }, async (err, user) => {
     if (err || !user) {
       const reason = err?.code === 'OAUTH_EMAIL_MISSING' ? 'email' : 'failed';
       return res.redirect(
         `${base}/login?oauth=${reason}&provider=${provider}&redirect=${encodeURIComponent(redirect)}`,
       );
     }
-    const token = createToken(user._id);
+    const code = await createOAuthCode(user._id);
     return res.redirect(
-      `${base}/oauth/callback?token=${encodeURIComponent(token)}&provider=${provider}&redirect=${encodeURIComponent(redirect)}`,
+      `${base}/oauth/callback?code=${encodeURIComponent(code)}&provider=${provider}&redirect=${encodeURIComponent(redirect)}`,
     );
   })(req, res, next);
 };
 
-// User registration route
-userRouter.post('/register', registerUser);
-// User login route
-userRouter.post('/login', loginUser);
-// Admin login route
-userRouter.post('/admin/login', adminLogin);
+userRouter.post('/register', authLimiter, validate({ body: registerSchema }), registerUser);
+userRouter.post('/login', authLimiter, validate({ body: loginSchema }), loginUser);
+userRouter.post('/refresh', refreshUserSession);
+userRouter.post('/logout', logoutUser);
+
+userRouter.post('/admin/login', authLimiter, validate({ body: loginSchema }), adminLogin);
+userRouter.post('/admin/refresh', refreshAdminSession);
+userRouter.post('/admin/logout', logoutAdmin);
+
+userRouter.post(
+  '/oauth/exchange',
+  authLimiter,
+  validate({ body: oauthExchangeSchema }),
+  exchangeOAuthCode,
+);
+
 userRouter.get('/me', authUser, getProfile);
-userRouter.patch('/me', authUser, updateProfile);
-userRouter.post('/change-password', authUser, changePassword);
-userRouter.post('/forgot-password', forgotPassword);
-userRouter.post('/reset-password', resetPassword);
-userRouter.get('/oauth/google', startOAuth('google', { scope: ['profile', 'email'] }));
+userRouter.patch('/me', authUser, validate({ body: updateProfileSchema }), updateProfile);
+userRouter.post(
+  '/change-password',
+  authUser,
+  validate({ body: changePasswordSchema }),
+  changePassword,
+);
+userRouter.post(
+  '/forgot-password',
+  authLimiter,
+  validate({ body: forgotPasswordSchema }),
+  forgotPassword,
+);
+userRouter.post(
+  '/reset-password',
+  authLimiter,
+  validate({ body: resetPasswordSchema }),
+  resetPassword,
+);
+userRouter.get('/oauth/google', authLimiter, startOAuth('google', { scope: ['profile', 'email'] }));
 userRouter.get('/oauth/google/callback', finishOAuth('google'));
-userRouter.get('/oauth/github', startOAuth('github', { scope: ['user:email'] }));
+userRouter.get('/oauth/github', authLimiter, startOAuth('github', { scope: ['user:email'] }));
 userRouter.get('/oauth/github/callback', finishOAuth('github'));
 
 export default userRouter;

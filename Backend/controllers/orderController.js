@@ -5,6 +5,7 @@ import razorpay from 'razorpay';
 import orderModel from '../models/orderModel.js';
 import userModel from '../models/userModel.js';
 import productModel from '../models/productModel.js';
+import { bumpProductCacheVersion, cacheStore } from '../config/cache.js';
 import { logInfo, logWarn, logError } from '../utils/logger.js';
 import {
   validateOrderRequest,
@@ -17,19 +18,48 @@ import {
   calculateTotals,
   buildStripeLineItems,
 } from '../services/orderPricing.js';
-import { buildStatusEntry, appendStatusHistory } from '../services/orderLifecycle.js';
+import {
+  buildStatusEntry,
+  canTransitionStatus,
+} from '../services/orderLifecycle.js';
 import { sendOrderConfirmation, sendOrderStatusUpdate } from '../services/emailService.js';
+import { enqueueTask } from '../services/taskQueue.js';
 
 const currency = 'inr';
 const deliveryChargeEnv = Number(process.env.DELIVERY_CHARGE);
 const deliveryCharge = Number.isFinite(deliveryChargeEnv) ? deliveryChargeEnv : 10;
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+export const timingSafeEqualHex = (expectedHex, providedHex) => {
+  if (typeof expectedHex !== 'string' || typeof providedHex !== 'string') return false;
+  const a = Buffer.from(expectedHex, 'utf8');
+  const b = Buffer.from(providedHex, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
 
-const razorpayInstance = new razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+let stripeClient = null;
+const getStripe = () => {
+  if (!stripeClient) {
+    if (!process.env.STRIPE_SECRET_KEY) {
+      throw new Error('Stripe is not configured');
+    }
+    stripeClient = new Stripe(process.env.STRIPE_SECRET_KEY);
+  }
+  return stripeClient;
+};
+
+let razorpayClient = null;
+const getRazorpay = () => {
+  if (!razorpayClient) {
+    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+      throw new Error('Razorpay is not configured');
+    }
+    razorpayClient = new razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET,
+    });
+  }
+  return razorpayClient;
+};
 
 const getIdempotencyKey = (req) => {
   const key = req.headers['idempotency-key'] || req.body?.idempotencyKey;
@@ -98,31 +128,201 @@ const restockItems = async (orderItems) => {
     },
   }));
   await productModel.bulkWrite(ops);
+  await bumpProductCacheVersion();
 };
 
-const autoCancelPendingOrders = async () => {
-  const ttlMinutes = Number(process.env.PAYMENT_PENDING_TTL_MINUTES) || 30;
-  const threshold = new Date(Date.now() - ttlMinutes * 60 * 1000);
-
-  const pendingOrders = await orderModel.find({
-    status: 'Payment Pending',
-    payment: false,
-    date: { $lt: threshold },
+const queueOrderConfirmationEmail = (order, paymentMethodLabel) => {
+  if (!order) return;
+  enqueueTask(`order.confirmation_email.${order._id}`, async () => {
+    const user = await userModel.findById(order.userId).select('email name').lean();
+    if (!user?.email) return;
+    await sendOrderConfirmation(user.email, {
+      orderId: order._id,
+      customerName: user.name || 'Customer',
+      items: (order.items || []).map((item) => ({
+        name: item.name,
+        size: item.size,
+        quantity: item.quantity,
+        price: item.price,
+      })),
+      subtotal: (order.items || []).reduce((sum, item) => sum + item.price * item.quantity, 0),
+      deliveryCharge,
+      tax: 0,
+      total: order.amount,
+      paymentMethod: paymentMethodLabel,
+    });
+    logInfo('order.confirmation.email.sent', { orderId: order._id });
   });
+};
 
-  for (const order of pendingOrders) {
-    const updated = await orderModel.findOneAndUpdate(
-      { _id: order._id, status: 'Payment Pending', payment: false },
+/**
+ * Atomically transitions an unpaid order to Cancelled and restocks items EXACTLY ONCE.
+ * Prevents double-restock race conditions between webhooks, verify endpoints, and expiry sweeps.
+ */
+export const cancelAndRestockOrderOnce = async ({
+  orderId,
+  allowedStatuses = ['Payment Pending'],
+  by = 'system',
+  requireUnpaid = true,
+}) => {
+  const filter = {
+    _id: orderId,
+    status: { $in: allowedStatuses },
+    ...(requireUnpaid ? { payment: false } : {}),
+  };
+
+  const cancelled = await orderModel.findOneAndUpdate(
+    filter,
+    {
+      $set: { status: 'Cancelled' },
+      $push: { statusHistory: buildStatusEntry('Cancelled', by) },
+    },
+    { new: true },
+  );
+
+  if (!cancelled) return null;
+
+  await restockItems(cancelled.items);
+  return cancelled;
+};
+
+/**
+ * Atomically confirms payment for an order.
+ * If the order already expired to Cancelled, attempts to re-reserve stock inside a transaction;
+ * if stock is unavailable, marks status 'Refund Required' to prevent overselling.
+ */
+export const confirmOrderPaymentAtomically = async ({
+  order,
+  paymentId = '',
+  paymentOrderId = '',
+  gateway,
+}) => {
+  if (!order) return { outcome: 'missing', order: null };
+  if (order.payment) return { outcome: 'already_paid', order };
+
+  if (order.status !== 'Cancelled') {
+    const updatedOrder = await orderModel.findOneAndUpdate(
+      { _id: order._id, payment: false, status: { $ne: 'Cancelled' } },
       {
-        $set: { payment: false, status: 'Cancelled' },
-        $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
+        $set: {
+          payment: true,
+          status: 'Order Placed',
+          paymentId,
+          ...(paymentOrderId ? { paymentOrderId } : {}),
+          paymentGateway: gateway,
+        },
+        $push: { statusHistory: buildStatusEntry('Order Placed', 'system') },
       },
       { new: true },
     );
-    if (updated) {
-      await restockItems(order.items);
-      logInfo('order.pending.auto_cancel', { orderId: order._id });
+
+    if (updatedOrder) {
+      await userModel.findByIdAndUpdate(updatedOrder.userId, { cartData: {} });
+      queueOrderConfirmationEmail(updatedOrder, gateway);
+      return { outcome: 'confirmed', order: updatedOrder };
     }
+  }
+
+  // Late-payment path: order expired/cancelled while user was paying
+  const fresh = await orderModel.findById(order._id);
+  if (!fresh) return { outcome: 'missing', order: null };
+  if (fresh.payment) return { outcome: 'already_paid', order: fresh };
+
+  if (fresh.status === 'Cancelled') {
+    const session = await mongoose.startSession();
+    try {
+      let recoveredOrder = null;
+      await session.withTransaction(async () => {
+        const { productsById, productIds } = await loadProductsMap(fresh.items, session);
+        if (productsById.size !== productIds.length) {
+          throw Object.assign(new Error('Products unavailable'), { code: 'PRODUCT_UNAVAILABLE' });
+        }
+        await reserveStock(fresh.items, productsById, session);
+        recoveredOrder = await orderModel.findOneAndUpdate(
+          { _id: fresh._id, status: 'Cancelled', payment: false },
+          {
+            $set: {
+              payment: true,
+              status: 'Order Placed',
+              paymentId,
+              ...(paymentOrderId ? { paymentOrderId } : {}),
+              paymentGateway: gateway,
+            },
+            $push: { statusHistory: buildStatusEntry('Order Placed', 'system') },
+          },
+          { new: true, session },
+        );
+      });
+
+      if (recoveredOrder) {
+        await bumpProductCacheVersion();
+        await userModel.findByIdAndUpdate(recoveredOrder.userId, { cartData: {} });
+        queueOrderConfirmationEmail(recoveredOrder, gateway);
+        logInfo('order.late_payment.recovered', { orderId: recoveredOrder._id, gateway });
+        return { outcome: 'confirmed', order: recoveredOrder };
+      }
+    } catch (err) {
+      if (err?.code === 'OUT_OF_STOCK' || err?.code === 'PRODUCT_UNAVAILABLE') {
+        const refundOrder = await orderModel.findOneAndUpdate(
+          { _id: fresh._id, status: 'Cancelled', payment: false },
+          {
+            $set: {
+              payment: true,
+              status: 'Refund Required',
+              paymentId,
+              ...(paymentOrderId ? { paymentOrderId } : {}),
+              paymentGateway: gateway,
+            },
+            $push: { statusHistory: buildStatusEntry('Refund Required', 'system') },
+          },
+          { new: true },
+        );
+        logError('order.late_payment.refund_required', {
+          orderId: fresh._id,
+          gateway,
+          paymentId,
+        });
+        return { outcome: 'refund_required', order: refundOrder || fresh };
+      }
+      throw err;
+    } finally {
+      session.endSession();
+    }
+  }
+
+  return { outcome: 'already_paid', order: fresh };
+};
+
+const autoCancelPendingOrders = async () => {
+  const locked = await cacheStore.acquireLock('lock:auto_cancel_pending', 55);
+  if (!locked) return;
+
+  try {
+    const ttlMinutes = Number(process.env.PAYMENT_PENDING_TTL_MINUTES) || 30;
+    const threshold = new Date(Date.now() - ttlMinutes * 60 * 1000);
+
+    const pendingOrders = await orderModel
+      .find({
+        status: 'Payment Pending',
+        payment: false,
+        date: { $lt: threshold },
+      })
+      .select('_id')
+      .limit(200)
+      .lean();
+
+    for (const order of pendingOrders) {
+      const cancelled = await cancelAndRestockOrderOnce({
+        orderId: order._id,
+        allowedStatuses: ['Payment Pending'],
+        by: 'system',
+      });
+      if (cancelled) {
+        logInfo('order.pending.auto_cancel', { orderId: order._id });
+      }
+    }
+  } finally {
+    await cacheStore.releaseLock('lock:auto_cancel_pending');
   }
 };
 
@@ -130,7 +330,7 @@ const autoCancelPendingOrders = async () => {
 const placeOrder = async (req, res) => {
   try {
     const userId = req.userId;
-    const { items, address } = req.body;
+    const { items, address } = req.validated?.body || req.body;
     const idempotencyKey = getIdempotencyKey(req);
 
     if (!userId) return res.status(401).json({ success: false, message: 'Not authorized' });
@@ -138,7 +338,7 @@ const placeOrder = async (req, res) => {
     if (validationError) return res.status(400).json({ success: false, message: validationError });
 
     if (idempotencyKey) {
-      const existing = await orderModel.findOne({ userId, idempotencyKey });
+      const existing = await orderModel.findOne({ userId, idempotencyKey }).lean();
       if (existing) return res.json({ success: true, orderId: existing._id, order: existing });
     }
 
@@ -180,42 +380,16 @@ const placeOrder = async (req, res) => {
         await userModel.findByIdAndUpdate(userId, { cartData: {} }, { session });
       });
 
-      logInfo('order.cod.created', { orderId: createdOrder?._id, userId });
-      
-      // Send confirmation email
-      try {
-        const user = await userModel.findById(userId).select('email name');
-        if (user && createdOrder) {
-          const orderDetails = {
-            orderId: createdOrder._id,
-            customerName: user.name,
-            items: createdOrder.items.map((item) => ({
-              name: item.name,
-              size: item.size,
-              quantity: item.quantity,
-              price: item.price,
-            })),
-            subtotal: createdOrder.items.reduce((sum, item) => sum + item.price * item.quantity, 0),
-            deliveryCharge: deliveryCharge,
-            tax: 0,
-            total: createdOrder.amount,
-            paymentMethod: 'Cash on Delivery',
-          };
-          await sendOrderConfirmation(user.email, orderDetails);
-          logInfo('order.confirmation.email.sent', { orderId: createdOrder._id, email: user.email });
-        } else {
-          logWarn('order.confirmation.email.skip', { reason: 'user_or_order_missing' });
-        }
-      } catch (emailError) {
-        logWarn('order.confirmation.email.failed', { error: emailError.message });
-      }
-      
+      await bumpProductCacheVersion();
+      logInfo('order.cod.created', { requestId: req.id, orderId: createdOrder?._id, userId });
+      queueOrderConfirmationEmail(createdOrder, 'Cash on Delivery');
+
       return res
         .status(201)
         .json({ success: true, orderId: createdOrder?._id, order: createdOrder });
     } catch (error) {
       if (error?.code === 11000 && idempotencyKey) {
-        const existing = await orderModel.findOne({ userId, idempotencyKey });
+        const existing = await orderModel.findOne({ userId, idempotencyKey }).lean();
         if (existing) return res.json({ success: true, orderId: existing._id, order: existing });
       }
       throw error;
@@ -227,12 +401,10 @@ const placeOrder = async (req, res) => {
       return res.status(409).json({ success: false, message: error.message });
     if (error?.code === 'PRODUCT_UNAVAILABLE')
       return res.status(400).json({ success: false, message: error.message });
-    if (error?.code === 'INVALID_SIZE')
+    if (error?.code === 'INVALID_SIZE' || error?.code === 'INVALID_QUANTITY')
       return res.status(400).json({ success: false, message: error.message });
-    if (error?.code === 'INVALID_QUANTITY')
-      return res.status(400).json({ success: false, message: error.message });
-    logError('order.cod.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.cod.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to place order' });
   }
 };
 
@@ -240,18 +412,16 @@ const placeOrder = async (req, res) => {
 const placeOrderStripe = async (req, res) => {
   try {
     const userId = req.userId;
-    const { items, address } = req.body;
-    const { origin } = req.headers;
+    const { items, address } = req.validated?.body || req.body;
+    const origin = req.headers.origin;
     const idempotencyKey = getIdempotencyKey(req);
 
     if (!userId) return res.status(401).json({ success: false, message: 'Not authorized' });
-    if (!origin)
-      return res.status(400).json({ success: false, message: 'origin header is required' });
     const validationError = validateOrderRequest({ items, address });
     if (validationError) return res.status(400).json({ success: false, message: validationError });
 
     if (idempotencyKey) {
-      const existing = await orderModel.findOne({ userId, idempotencyKey });
+      const existing = await orderModel.findOne({ userId, idempotencyKey }).lean();
       if (existing)
         return res.json({
           success: true,
@@ -298,9 +468,10 @@ const placeOrderStripe = async (req, res) => {
         );
         createdOrder = doc;
       });
+      await bumpProductCacheVersion();
     } catch (error) {
       if (error?.code === 11000 && idempotencyKey) {
-        const existing = await orderModel.findOne({ userId, idempotencyKey });
+        const existing = await orderModel.findOne({ userId, idempotencyKey }).lean();
         if (existing)
           return res.json({
             success: true,
@@ -316,7 +487,7 @@ const placeOrderStripe = async (req, res) => {
 
     try {
       const line_items = buildStripeLineItems(orderItems, deliveryCharge, currency);
-      const stripeSession = await stripe.checkout.sessions.create(
+      const stripeSession = await getStripe().checkout.sessions.create(
         {
           success_url: `${origin}/verify?success=true&orderId=${createdOrder._id}`,
           cancel_url: `${origin}/verify?success=false&orderId=${createdOrder._id}`,
@@ -327,7 +498,6 @@ const placeOrderStripe = async (req, res) => {
         idempotencyKey ? { idempotencyKey } : undefined,
       );
 
-      // ✅ Save paymentOrderId and wait before responding
       await orderModel.findByIdAndUpdate(createdOrder._id, {
         $set: {
           paymentOrderId: stripeSession.id,
@@ -338,45 +508,45 @@ const placeOrderStripe = async (req, res) => {
       });
 
       logInfo('order.stripe.created', {
+        requestId: req.id,
         orderId: createdOrder._id,
         userId,
         sessionId: stripeSession.id,
       });
-      res
+      return res
         .status(201)
         .json({ success: true, session_url: stripeSession.url, orderId: createdOrder._id });
     } catch (error) {
       logError('order.stripe.session.error', {
+        requestId: req.id,
         message: error.message,
         orderId: createdOrder?._id,
       });
       if (createdOrder) {
-        await orderModel.findByIdAndUpdate(createdOrder._id, {
-          $set: { status: 'Cancelled', payment: false },
-          $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
+        await cancelAndRestockOrderOnce({
+          orderId: createdOrder._id,
+          allowedStatuses: ['Payment Pending'],
+          by: 'system',
         });
-        await restockItems(createdOrder.items || orderItems);
       }
-      res.status(500).json({ success: false, message: error.message });
+      return res.status(500).json({ success: false, message: 'Failed to create Stripe session' });
     }
   } catch (error) {
     if (error?.code === 'OUT_OF_STOCK')
       return res.status(409).json({ success: false, message: error.message });
     if (error?.code === 'PRODUCT_UNAVAILABLE')
       return res.status(400).json({ success: false, message: error.message });
-    if (error?.code === 'INVALID_SIZE')
+    if (error?.code === 'INVALID_SIZE' || error?.code === 'INVALID_QUANTITY')
       return res.status(400).json({ success: false, message: error.message });
-    if (error?.code === 'INVALID_QUANTITY')
-      return res.status(400).json({ success: false, message: error.message });
-    logError('order.stripe.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.stripe.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to place Stripe order' });
   }
 };
 
 // ── VERIFY STRIPE ─────────────────────────────────────────────────────────────
 const verifyStripe = async (req, res) => {
   const userId = req.userId;
-  const { orderId, success } = req.body;
+  const { orderId, success } = req.validated?.body || req.body;
 
   try {
     if (!userId) return res.status(401).json({ success: false, message: 'Not authorized' });
@@ -386,25 +556,20 @@ const verifyStripe = async (req, res) => {
     const order = await orderModel.findOne({ _id: orderId, userId });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    // Already confirmed
     if (order.payment) return res.json({ success: true, status: order.status, payment: true });
 
-    // User cancelled
     const isSuccess = success === 'true' || success === true;
     if (!isSuccess) {
-      if (order.status !== 'Cancelled') {
-        await orderModel.findByIdAndUpdate(orderId, {
-          $set: { payment: false, status: 'Cancelled' },
-          $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
-        });
-        await restockItems(order.items);
-      }
+      await cancelAndRestockOrderOnce({
+        orderId,
+        allowedStatuses: ['Payment Pending'],
+        by: 'system',
+      });
       return res
         .status(400)
         .json({ success: false, message: 'Payment cancelled', status: 'Cancelled' });
     }
 
-    // ✅ paymentOrderId not saved yet — wait and retry once
     let paymentOrderId = order.paymentOrderId;
     if (!paymentOrderId) {
       await new Promise((r) => setTimeout(r, 1500));
@@ -421,69 +586,50 @@ const verifyStripe = async (req, res) => {
         message: 'Payment processing',
       });
 
-    // ✅ Verify directly with Stripe — don't rely on webhook for local dev
     try {
-      const stripeSession = await stripe.checkout.sessions.retrieve(paymentOrderId);
+      const stripeSession = await getStripe().checkout.sessions.retrieve(paymentOrderId);
 
       if (stripeSession.payment_status === 'paid') {
-        const updatedOrder = await orderModel.findByIdAndUpdate(orderId, {
-          $set: {
+        const result = await confirmOrderPaymentAtomically({
+          order,
+          paymentId: stripeSession.payment_intent || '',
+          paymentOrderId,
+          gateway: 'Stripe',
+        });
+
+        if (result.outcome === 'refund_required') {
+          return res.status(409).json({
+            success: false,
+            status: 'Refund Required',
             payment: true,
-            status: 'Order Placed',
-            paymentId: stripeSession.payment_intent || '',
-            paymentGateway: 'Stripe',
-          },
-          $push: { statusHistory: buildStatusEntry('Order Placed', 'system') },
-        }, { new: true });
-        
-        await userModel.findByIdAndUpdate(userId, { cartData: {} });
-        logInfo('order.stripe.verify.confirmed', { orderId, sessionId: paymentOrderId });
-        
-        // Send confirmation email
-        try {
-          const user = await userModel.findById(userId).select('email name');
-          if (user && updatedOrder) {
-            const orderDetails = {
-              orderId: updatedOrder._id,
-              customerName: user.name,
-              items: updatedOrder.items.map((item) => ({
-                name: item.name,
-                size: item.size,
-                quantity: item.quantity,
-                price: item.price,
-              })),
-              subtotal: updatedOrder.items.reduce((sum, item) => sum + item.price * item.quantity, 0),
-              deliveryCharge: deliveryCharge,
-              tax: 0,
-              total: updatedOrder.amount,
-              paymentMethod: 'Stripe',
-            };
-            await sendOrderConfirmation(user.email, orderDetails);
-            logInfo('order.confirmation.email.sent', { orderId: updatedOrder._id, email: user.email });
-          } else {
-            logWarn('order.confirmation.email.skip', { reason: 'user_or_order_missing' });
-          }
-        } catch (emailError) {
-          logWarn('order.confirmation.email.failed', { error: emailError.message });
+            message: 'Item went out of stock after checkout expired; refund required.',
+          });
         }
-        
+
+        logInfo('order.stripe.verify.confirmed', {
+          requestId: req.id,
+          orderId,
+          sessionId: paymentOrderId,
+        });
         return res.json({ success: true, status: 'Order Placed', payment: true });
       }
 
       if (stripeSession.status === 'expired') {
-        if (order.status !== 'Cancelled') {
-          await orderModel.findByIdAndUpdate(orderId, {
-            $set: { payment: false, status: 'Cancelled' },
-            $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
-          });
-          await restockItems(order.items);
-        }
+        await cancelAndRestockOrderOnce({
+          orderId,
+          allowedStatuses: ['Payment Pending'],
+          by: 'system',
+        });
         return res
           .status(400)
           .json({ success: false, message: 'Payment session expired', status: 'Cancelled' });
       }
     } catch (stripeErr) {
-      logError('order.stripe.verify.fetch_failed', { message: stripeErr.message, orderId });
+      logError('order.stripe.verify.fetch_failed', {
+        requestId: req.id,
+        message: stripeErr.message,
+        orderId,
+      });
     }
 
     return res.status(202).json({
@@ -493,8 +639,8 @@ const verifyStripe = async (req, res) => {
       message: 'Payment processing',
     });
   } catch (error) {
-    logError('order.stripe.verify.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.stripe.verify.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to verify Stripe payment' });
   }
 };
 
@@ -502,7 +648,7 @@ const verifyStripe = async (req, res) => {
 const placeOrderRazorpay = async (req, res) => {
   try {
     const userId = req.userId;
-    const { items, address } = req.body;
+    const { items, address } = req.validated?.body || req.body;
     const idempotencyKey = getIdempotencyKey(req);
 
     if (!userId) return res.status(401).json({ success: false, message: 'Not authorized' });
@@ -510,7 +656,7 @@ const placeOrderRazorpay = async (req, res) => {
     if (validationError) return res.status(400).json({ success: false, message: validationError });
 
     if (idempotencyKey) {
-      const existing = await orderModel.findOne({ userId, idempotencyKey });
+      const existing = await orderModel.findOne({ userId, idempotencyKey }).lean();
       if (existing) {
         return res.json({
           success: true,
@@ -562,9 +708,10 @@ const placeOrderRazorpay = async (req, res) => {
         );
         createdOrder = doc;
       });
+      await bumpProductCacheVersion();
     } catch (error) {
       if (error?.code === 11000 && idempotencyKey) {
-        const existing = await orderModel.findOne({ userId, idempotencyKey });
+        const existing = await orderModel.findOne({ userId, idempotencyKey }).lean();
         if (existing)
           return res.json({
             success: true,
@@ -583,13 +730,12 @@ const placeOrderRazorpay = async (req, res) => {
     }
 
     try {
-      const razorpayOrder = await razorpayInstance.orders.create({
+      const razorpayOrder = await getRazorpay().orders.create({
         amount: Math.round(createdOrder.amount * 100),
         currency: currency.toUpperCase(),
         receipt: createdOrder._id.toString(),
       });
 
-      // ✅ Save and await before responding
       await orderModel.findByIdAndUpdate(createdOrder._id, {
         $set: {
           paymentOrderId: razorpayOrder.id,
@@ -599,36 +745,36 @@ const placeOrderRazorpay = async (req, res) => {
       });
 
       logInfo('order.razorpay.created', {
+        requestId: req.id,
         orderId: createdOrder._id,
         userId,
         razorpayOrderId: razorpayOrder.id,
       });
-      res.status(201).json({ success: true, order: razorpayOrder, orderId: createdOrder._id });
+      return res.status(201).json({ success: true, order: razorpayOrder, orderId: createdOrder._id });
     } catch (error) {
       logError('order.razorpay.order.error', {
+        requestId: req.id,
         message: error.message,
         orderId: createdOrder?._id,
       });
       if (createdOrder) {
-        await orderModel.findByIdAndUpdate(createdOrder._id, {
-          $set: { status: 'Cancelled', payment: false },
-          $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
+        await cancelAndRestockOrderOnce({
+          orderId: createdOrder._id,
+          allowedStatuses: ['Payment Pending'],
+          by: 'system',
         });
-        await restockItems(createdOrder.items || orderItems);
       }
-      res.status(500).json({ success: false, message: error.message });
+      return res.status(500).json({ success: false, message: 'Failed to create Razorpay order' });
     }
   } catch (error) {
     if (error?.code === 'OUT_OF_STOCK')
       return res.status(409).json({ success: false, message: error.message });
     if (error?.code === 'PRODUCT_UNAVAILABLE')
       return res.status(400).json({ success: false, message: error.message });
-    if (error?.code === 'INVALID_SIZE')
+    if (error?.code === 'INVALID_SIZE' || error?.code === 'INVALID_QUANTITY')
       return res.status(400).json({ success: false, message: error.message });
-    if (error?.code === 'INVALID_QUANTITY')
-      return res.status(400).json({ success: false, message: error.message });
-    logError('order.razorpay.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.razorpay.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to place Razorpay order' });
   }
 };
 
@@ -636,7 +782,8 @@ const placeOrderRazorpay = async (req, res) => {
 const verifyRazorpay = async (req, res) => {
   try {
     const userId = req.userId;
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, orderId } = req.body;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, orderId } =
+      req.validated?.body || req.body;
 
     if (!userId) return res.status(401).json({ success: false, message: 'Not authorized' });
     const validationError = validateRazorpayVerifyRequest({
@@ -648,99 +795,106 @@ const verifyRazorpay = async (req, res) => {
     if (!process.env.RAZORPAY_KEY_SECRET)
       return res.status(500).json({ success: false, message: 'Razorpay secret is not configured' });
 
-    // ✅ Verify signature
     const expectedSignature = crypto
       .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest('hex');
 
-    if (expectedSignature !== razorpay_signature)
+    if (!timingSafeEqualHex(expectedSignature, razorpay_signature))
       return res.status(400).json({ success: false, message: 'Invalid Razorpay signature' });
 
-    // ✅ Find by paymentOrderId OR by DB orderId as fallback
     let order = await orderModel.findOne({ userId, paymentOrderId: razorpay_order_id });
     if (!order && orderId) order = await orderModel.findOne({ _id: orderId, userId });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    if (order.status === 'Cancelled')
-      return res
-        .status(400)
-        .json({ success: false, message: 'Order was cancelled', status: 'Cancelled' });
+    const result = await confirmOrderPaymentAtomically({
+      order,
+      paymentId: razorpay_payment_id,
+      paymentOrderId: razorpay_order_id,
+      gateway: 'Razorpay',
+    });
 
-    // Already paid
-    if (order.payment) return res.json({ success: true, status: order.status, payment: true });
-
-    // ✅ Signature valid = payment confirmed — update immediately
-    const updatedOrder = await orderModel.findByIdAndUpdate(order._id, {
-      $set: {
+    if (result.outcome === 'refund_required') {
+      return res.status(409).json({
+        success: false,
+        status: 'Refund Required',
         payment: true,
-        status: 'Order Placed',
-        paymentId: razorpay_payment_id,
-        paymentOrderId: razorpay_order_id,
-        paymentGateway: 'Razorpay',
-      },
-      $push: { statusHistory: buildStatusEntry('Order Placed', 'system') },
-    }, { new: true });
-    
-    await userModel.findByIdAndUpdate(userId, { cartData: {} });
-    logInfo('order.razorpay.verify.confirmed', { orderId: order._id, razorpay_order_id });
-
-    // Send confirmation email
-    try {
-      const user = await userModel.findById(userId).select('email name');
-      if (user && updatedOrder) {
-        const orderDetails = {
-          orderId: updatedOrder._id,
-          customerName: user.name,
-          items: updatedOrder.items.map((item) => ({
-            name: item.name,
-            size: item.size,
-            quantity: item.quantity,
-            price: item.price,
-          })),
-          subtotal: updatedOrder.items.reduce((sum, item) => sum + item.price * item.quantity, 0),
-          deliveryCharge: deliveryCharge,
-          tax: 0,
-          total: updatedOrder.amount,
-          paymentMethod: 'Razorpay',
-        };
-        await sendOrderConfirmation(user.email, orderDetails);
-        logInfo('order.confirmation.email.sent', { orderId: updatedOrder._id, email: user.email });
-      } else {
-        logWarn('order.confirmation.email.skip', { reason: 'user_or_order_missing' });
-      }
-    } catch (emailError) {
-      logWarn('order.confirmation.email.failed', { error: emailError.message });
+        message: 'Order expired and item went out of stock; refund required.',
+      });
     }
 
+    logInfo('order.razorpay.verify.confirmed', {
+      requestId: req.id,
+      orderId: order._id,
+      razorpay_order_id,
+    });
     return res.json({ success: true, status: 'Order Placed', payment: true });
   } catch (error) {
-    logError('order.razorpay.verify.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.razorpay.verify.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to verify Razorpay payment' });
   }
 };
 
-// ── ALL ORDERS (Admin) ────────────────────────────────────────────────────────
+// ── ALL ORDERS (Admin, paginated newest-first) ────────────────────────────────
 const allOrders = async (req, res) => {
   try {
-    const orders = await orderModel.find({});
-    res.json({ success: true, orders });
+    const pageRaw = req.query?.page ?? req.body?.page ?? 1;
+    const limitRaw = req.query?.limit ?? req.body?.limit ?? 50;
+    const page = Math.max(Number(pageRaw) || 1, 1);
+    const limit = Math.min(Math.max(Number(limitRaw) || 50, 1), 100);
+    const skip = (page - 1) * limit;
+
+    const [total, orders] = await Promise.all([
+      orderModel.countDocuments({}),
+      orderModel.find({}).sort({ date: -1 }).skip(skip).limit(limit).lean(),
+    ]);
+
+    return res.json({
+      success: true,
+      orders,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
   } catch (error) {
-    logError('order.list.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.list.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to load orders' });
   }
 };
 
-// ── USER ORDERS ───────────────────────────────────────────────────────────────
+// ── USER ORDERS (paginated newest-first) ──────────────────────────────────────
 const userOrders = async (req, res) => {
   try {
     const userId = req.userId;
     if (!userId) return res.status(401).json({ success: false, message: 'Not authorized' });
-    const orders = await orderModel.find({ userId });
-    res.json({ success: true, orders });
+
+    const pageRaw = req.query?.page ?? req.body?.page ?? 1;
+    const limitRaw = req.query?.limit ?? req.body?.limit ?? 20;
+    const page = Math.max(Number(pageRaw) || 1, 1);
+    const limit = Math.min(Math.max(Number(limitRaw) || 20, 1), 50);
+    const skip = (page - 1) * limit;
+
+    const [total, orders] = await Promise.all([
+      orderModel.countDocuments({ userId }),
+      orderModel.find({ userId }).sort({ date: -1 }).skip(skip).limit(limit).lean(),
+    ]);
+
+    return res.json({
+      success: true,
+      orders,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
   } catch (error) {
-    logError('order.user.list.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.user.list.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to load user orders' });
   }
 };
 
@@ -749,50 +903,74 @@ const getOrder = async (req, res) => {
   try {
     const orderId = req.params.orderId || req.query.orderId || req.body.orderId;
     if (!orderId) return res.status(400).json({ success: false, message: 'orderId is required' });
-    const order = await orderModel.findById(orderId);
+    const order = await orderModel.findById(orderId).lean();
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    res.json({ success: true, order });
+    return res.json({ success: true, order });
   } catch (error) {
-    logError('order.get.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.get.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to load order' });
   }
 };
 
-// ── UPDATE STATUS (Admin) ─────────────────────────────────────────────────────
+// ── UPDATE STATUS (Admin, state-machine validated) ─────────────────────────────
 const updateStatus = async (req, res) => {
   try {
-    const { orderId, status } = req.body;
+    const { orderId, status } = req.validated?.body || req.body;
     if (!orderId || !status)
       return res.status(400).json({ success: false, message: 'orderId and status are required' });
+
     const order = await orderModel.findById(orderId);
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
     if (order.status === status) return res.json({ success: true, message: 'Status unchanged' });
-    order.status = status;
-    order.statusHistory = appendStatusHistory(
-      order.statusHistory,
-      status,
-      req.adminEmail || 'admin',
-    );
-    await order.save();
-    logInfo('order.status.updated', { orderId, status, by: req.adminEmail || 'admin' });
-    
-    // Send status update email
-    try {
-      const user = await userModel.findById(order.userId).select('email name');
-      if (user) {
-        await sendOrderStatusUpdate(user.email, user.name, orderId, status.toLowerCase());
-        logInfo('order.status.email.sent', { orderId, status });
-      } else {
-        logWarn('order.status.email.skip', { reason: 'user_not_found' });
-      }
-    } catch (emailError) {
-      logWarn('order.status.email.failed', { error: emailError.message });
+
+    if (!canTransitionStatus(order.status, status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid status transition from ${order.status} to ${status}`,
+      });
     }
-    
-    res.json({ success: true, message: 'Status Updated' });
+
+    const actor = req.adminEmail || 'admin';
+    let updatedOrder = null;
+
+    if (status === 'Cancelled') {
+      updatedOrder = await cancelAndRestockOrderOnce({
+        orderId,
+        allowedStatuses: ['Payment Pending', 'Order Placed', 'Packing', 'Refund Required'],
+        by: actor,
+        requireUnpaid: false,
+      });
+      if (!updatedOrder) {
+        return res.status(409).json({ success: false, message: 'Order status changed concurrently' });
+      }
+    } else {
+      updatedOrder = await orderModel.findOneAndUpdate(
+        { _id: orderId, status: order.status },
+        {
+          $set: { status },
+          $push: { statusHistory: buildStatusEntry(status, actor) },
+        },
+        { new: true },
+      );
+      if (!updatedOrder) {
+        return res.status(409).json({ success: false, message: 'Order status changed concurrently' });
+      }
+    }
+
+    logInfo('order.status.updated', { requestId: req.id, orderId, status, by: actor });
+
+    enqueueTask(`order.status_email.${orderId}.${status}`, async () => {
+      const user = await userModel.findById(updatedOrder.userId).select('email name').lean();
+      if (user?.email) {
+        await sendOrderStatusUpdate(user.email, user.name || 'Customer', orderId, status.toLowerCase());
+        logInfo('order.status.email.sent', { orderId, status });
+      }
+    });
+
+    return res.json({ success: true, message: 'Status Updated' });
   } catch (error) {
-    logError('order.status.update.error', { message: error.message });
-    res.status(500).json({ success: false, message: error.message });
+    logError('order.status.update.error', { requestId: req.id, message: error.message });
+    return res.status(500).json({ success: false, message: 'Failed to update status' });
   }
 };
 
@@ -809,7 +987,7 @@ const stripeWebhook = async (req, res) => {
   let event;
 
   try {
-    event = stripe.webhooks.constructEvent(req.body, signature, process.env.STRIPE_WEBHOOK_SECRET);
+    event = getStripe().webhooks.constructEvent(req.body, signature, process.env.STRIPE_WEBHOOK_SECRET);
   } catch (error) {
     logWarn('stripe.webhook.signature_failed', { message: error.message });
     return res.status(400).send(`Webhook Error: ${error.message}`);
@@ -829,18 +1007,13 @@ const stripeWebhook = async (req, res) => {
         return res.json({ received: true });
       }
 
-      if (!order.payment) {
-        await orderModel.findByIdAndUpdate(order._id, {
-          $set: {
-            payment: true,
-            status: 'Order Placed',
-            paymentId: data.payment_intent || '',
-            paymentOrderId: data.id,
-            paymentGateway: 'Stripe',
-          },
-          $push: { statusHistory: buildStatusEntry('Order Placed', 'system') },
-        });
-        await userModel.findByIdAndUpdate(order.userId, { cartData: {} });
+      const result = await confirmOrderPaymentAtomically({
+        order,
+        paymentId: data.payment_intent || '',
+        paymentOrderId: data.id,
+        gateway: 'Stripe',
+      });
+      if (result.outcome === 'confirmed') {
         logInfo('stripe.webhook.paid', { orderId: order._id, sessionId: data.id });
       }
     }
@@ -853,20 +1026,23 @@ const stripeWebhook = async (req, res) => {
       const order = orderId
         ? await orderModel.findById(orderId)
         : await orderModel.findOne({ paymentOrderId: data.id });
-      if (order && order.status !== 'Cancelled') {
-        await orderModel.findByIdAndUpdate(order._id, {
-          $set: { payment: false, status: 'Cancelled' },
-          $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
+
+      if (order) {
+        const cancelled = await cancelAndRestockOrderOnce({
+          orderId: order._id,
+          allowedStatuses: ['Payment Pending'],
+          by: 'system',
         });
-        await restockItems(order.items);
-        logInfo('stripe.webhook.expired', { orderId: order._id, sessionId: data.id });
+        if (cancelled) {
+          logInfo('stripe.webhook.expired', { orderId: order._id, sessionId: data.id });
+        }
       }
     }
 
     return res.json({ received: true });
   } catch (error) {
     logError('stripe.webhook.error', { message: error.message });
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: 'Webhook processing failed' });
   }
 };
 
@@ -886,7 +1062,7 @@ const razorpayWebhook = async (req, res) => {
     .update(rawBody)
     .digest('hex');
 
-  if (signature !== expectedSignature) {
+  if (!timingSafeEqualHex(expectedSignature, signature)) {
     logWarn('razorpay.webhook.signature_failed');
     return res.status(400).json({ success: false, message: 'Invalid signature' });
   }
@@ -904,7 +1080,7 @@ const razorpayWebhook = async (req, res) => {
       let order = orderId ? await orderModel.findOne({ paymentOrderId: orderId }) : null;
       if (!order && orderId) {
         try {
-          const rzpOrder = await razorpayInstance.orders.fetch(orderId);
+          const rzpOrder = await getRazorpay().orders.fetch(orderId);
           if (rzpOrder?.receipt) order = await orderModel.findById(rzpOrder.receipt);
         } catch (e) {
           logWarn('razorpay.webhook.order_fetch_failed', { orderId, message: e.message });
@@ -914,17 +1090,14 @@ const razorpayWebhook = async (req, res) => {
         logWarn('razorpay.webhook.order_missing', { orderId });
         return res.json({ received: true });
       }
-      if (!order.payment) {
-        await orderModel.findByIdAndUpdate(order._id, {
-          $set: {
-            payment: true,
-            status: 'Order Placed',
-            paymentId: paymentId || '',
-            paymentGateway: 'Razorpay',
-          },
-          $push: { statusHistory: buildStatusEntry('Order Placed', 'system') },
-        });
-        await userModel.findByIdAndUpdate(order.userId, { cartData: {} });
+
+      const result = await confirmOrderPaymentAtomically({
+        order,
+        paymentId: paymentId || '',
+        paymentOrderId: orderId || '',
+        gateway: 'Razorpay',
+      });
+      if (result.outcome === 'confirmed') {
         logInfo('razorpay.webhook.paid', { orderId: order._id, razorpayOrderId: orderId });
       }
     }
@@ -932,20 +1105,22 @@ const razorpayWebhook = async (req, res) => {
     if (event === 'payment.failed') {
       const orderId = payload?.payload?.payment?.entity?.order_id;
       const order = orderId ? await orderModel.findOne({ paymentOrderId: orderId }) : null;
-      if (order && order.status !== 'Cancelled') {
-        await orderModel.findByIdAndUpdate(order._id, {
-          $set: { payment: false, status: 'Cancelled' },
-          $push: { statusHistory: buildStatusEntry('Cancelled', 'system') },
+      if (order) {
+        const cancelled = await cancelAndRestockOrderOnce({
+          orderId: order._id,
+          allowedStatuses: ['Payment Pending'],
+          by: 'system',
         });
-        await restockItems(order.items);
-        logInfo('razorpay.webhook.failed', { orderId: order._id, razorpayOrderId: orderId });
+        if (cancelled) {
+          logInfo('razorpay.webhook.failed', { orderId: order._id, razorpayOrderId: orderId });
+        }
       }
     }
 
     return res.json({ received: true });
   } catch (error) {
     logError('razorpay.webhook.error', { message: error.message });
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: 'Webhook processing failed' });
   }
 };
 

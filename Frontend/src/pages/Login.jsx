@@ -16,34 +16,51 @@ const Login = () => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const onSubmitHandler = async (event) => {
     event.preventDefault();
+    if (submitting) return;
+    const trimmedEmail = email.trim().toLowerCase();
+    const trimmedName = name.trim();
+
+    if (currentState === 'Sign Up') {
+      if (trimmedName.length < 2) return toast.error('Name must be at least 2 characters.');
+      if (password.length < 8) return toast.error('Password must be at least 8 characters.');
+    }
+
     try {
+      setSubmitting(true);
+      const base = apiBase || '';
       if (currentState === 'Sign Up') {
-        const response = await axios.post(backendUrl + '/api/user/register', {
-          name,
-          email,
-          password,
-        });
+        const response = await axios.post(
+          `${base}/api/user/register`,
+          { name: trimmedName, email: trimmedEmail, password },
+          { withCredentials: true },
+        );
         if (response.data.success) {
           setToken(response.data.token);
-          localStorage.setItem('token', response.data.token);
         } else {
           toast.error(response.data.message);
         }
       } else {
-        const response = await axios.post(backendUrl + '/api/user/login', { email, password });
+        const response = await axios.post(
+          `${base}/api/user/login`,
+          { email: trimmedEmail, password },
+          { withCredentials: true },
+        );
         if (response.data.success) {
           setToken(response.data.token);
-          localStorage.setItem('token', response.data.token);
         } else {
           toast.error(response.data.message);
         }
       }
     } catch (error) {
-      console.warn(error.message);
-      toast.error(error.message);
+      const msg = error?.response?.data?.message || error.message;
+      console.warn(msg);
+      toast.error(msg);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -106,6 +123,7 @@ const Login = () => {
               onChange={(e) => setName(e.target.value)}
               value={name}
               type="text"
+              maxLength={80}
               placeholder="Name"
               required
               className="w-full pl-10 pr-4 py-2.5 border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 text-sm placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
@@ -122,6 +140,7 @@ const Login = () => {
             onChange={(e) => setEmail(e.target.value)}
             value={email}
             type="email"
+            maxLength={254}
             placeholder="Email"
             required
             className="w-full pl-10 pr-4 py-2.5 border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 text-sm placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
@@ -137,6 +156,8 @@ const Login = () => {
             onChange={(e) => setPassword(e.target.value)}
             value={password}
             type={showPassword ? 'text' : 'password'}
+            minLength={isLogin ? 1 : 8}
+            maxLength={128}
             placeholder="Password"
             required
             className="w-full pl-10 pr-10 py-2.5 border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 text-sm placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
@@ -186,7 +207,8 @@ const Login = () => {
         {/* Submit */}
         <button
           type="submit"
-          className="bg-black text-white dark:bg-white dark:text-gray-900 dark:hover:bg-gray-100 w-full py-2.5 mt-2 text-sm font-medium hover:bg-gray-800 active:scale-[0.98] transition-all duration-150 flex items-center justify-center gap-2"
+          disabled={submitting}
+          className="bg-black text-white dark:bg-white dark:text-gray-900 dark:hover:bg-gray-100 w-full py-2.5 mt-2 text-sm font-medium hover:bg-gray-800 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed transition-all duration-150 flex items-center justify-center gap-2"
         >
           {isLogin ? (
             <>

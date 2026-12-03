@@ -10,15 +10,20 @@ const Login = ({ setToken }) => {
   const onSubmitHandler = async (e) => {
     e.preventDefault();
     try {
-      const response = await axios.post(backendUrl + '/api/user/admin/login', { email, password });
+      const response = await axios.post(
+        `${backendUrl}/api/user/admin/login`,
+        { email, password },
+        { withCredentials: true },
+      );
       if (response.data.success) {
         setToken(response.data.token);
       } else {
         toast.error(response.data.message);
       }
     } catch (error) {
-      console.warn(error);
-      toast.error(error.message);
+      const msg = error?.response?.data?.message || error.message;
+      console.warn(msg);
+      toast.error(msg);
     }
   };
 

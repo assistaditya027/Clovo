@@ -30,8 +30,16 @@ const Navbar = () => {
   const [profileOpen, setProfileOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
-  const { setShowSearch, getCartCount, navigate, token, setToken, setCartItems, getWishlistCount } =
-    useContext(ShopContext);
+  const {
+    setShowSearch,
+    getCartCount,
+    navigate,
+    token,
+    setToken,
+    setCartItems,
+    getWishlistCount,
+    backendUrl,
+  } = useContext(ShopContext);
   const { dark, toggle } = useTheme();
   const profileRef = useRef(null);
   const location = useLocation();
@@ -70,10 +78,24 @@ const Navbar = () => {
     return () => window.removeEventListener('resize', handler);
   }, []);
 
-  const logout = () => {
+  const logout = async () => {
     setProfileOpen(false);
     setVisible(false);
-    localStorage.removeItem('token');
+    const apiBase = backendUrl ? backendUrl.replace(/\/+$/, '') : '';
+    try {
+      await fetch(`${apiBase}/api/user/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: token ? { token } : undefined,
+      });
+    } catch {
+      // ignore network failure on logout
+    }
+    try {
+      localStorage.removeItem('token');
+    } catch {
+      // ignore
+    }
     setToken('');
     setCartItems({});
     navigate('/login');

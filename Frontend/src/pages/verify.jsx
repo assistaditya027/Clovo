@@ -28,7 +28,7 @@ const Verify = () => {
         const response = await axios.post(
           `${apiBase}/api/order/verifyStripe`,
           { success, orderId },
-          { headers: { token }, validateStatus: () => true },
+          { headers: { token }, validateStatus: (status) => status !== 401 },
         );
 
         if (response.status === 202) {

@@ -75,7 +75,7 @@ const WishlistItem = ({ product, currency, onToggleWishlist }) => {
   const comparePrice = Number(product.comparePrice) || 0;
   const hasDiscount = comparePrice > price;
   const discountPct = hasDiscount ? Math.round((1 - price / comparePrice) * 100) : 0;
-  const savings = hasDiscount ? comparePrice - price : 0;
+
 
   return (
     <div className="bg-white dark:bg-gray-900 rounded-lg shadow-sm hover:shadow-md transition-shadow duration-200 overflow-hidden group">

@@ -55,7 +55,8 @@ const CartQuantityControls = ({ item, onCommit, onStep, size = 'md', label }) =>
   const commit = () => {
     const parsed = parseInt(draft, 10);
     if (Number.isFinite(parsed) && parsed >= 1) {
-      if (parsed !== item.quantity) onCommit(parsed);
+      const clamped = Math.min(parsed, 50);
+      if (clamped !== item.quantity) onCommit(clamped);
       else setDraft(String(item.quantity));
     } else {
       setDraft(String(item.quantity));
@@ -94,8 +95,9 @@ const CartQuantityControls = ({ item, onCommit, onStep, size = 'md', label }) =>
       />
       <button
         type="button"
+        disabled={item.quantity >= 50}
         onClick={() => onStep(1)}
-        className={`${btnSize} flex items-center justify-center border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-800 active:bg-gray-200 dark:active:bg-gray-700 text-gray-600 dark:text-gray-400 transition-colors rounded-lg text-base leading-none select-none touch-manipulation`}
+        className={`${btnSize} flex items-center justify-center border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-800 active:bg-gray-200 dark:active:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed text-gray-600 dark:text-gray-400 transition-colors rounded-lg text-base leading-none select-none touch-manipulation`}
         aria-label={`Increase quantity${label ? ` of ${label}` : ''}`}
       >
         +

@@ -269,7 +269,7 @@ const Orders = ({ token, setToken }) => {
     try {
       const { data } = await axios.post(`${backendUrl}/api/order/list`, {}, { headers: { token } });
       if (data.success) {
-        setOrders(data.orders.reverse());
+        setOrders(data.orders);
       } else {
         toast.error(data.message);
       }

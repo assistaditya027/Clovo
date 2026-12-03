@@ -18,15 +18,11 @@ export const validateOrderRequest = ({ items, address }) => {
     if (!isNonEmptyString(String(address[field] ?? ''))) return `address.${field} is required`;
   }
 
-  // zipcode and phone can arrive as number (type="number" input) or string
-  const flexFields = ['zipcode', 'phone'];
-  for (const field of flexFields) {
-    const val = address[field];
-    const ok =
-      (typeof val === 'string' && val.trim().length > 0) ||
-      (typeof val === 'number' && Number.isFinite(val));
-    if (!ok) return `address.${field} is required`;
-  }
+  const zipVal = String(address.zipcode ?? '').trim();
+  if (!/^\d{5,10}$/.test(zipVal)) return 'address.zipcode must be 5 to 10 digits';
+
+  const phoneVal = String(address.phone ?? '').trim();
+  if (!/^\d{10,15}$/.test(phoneVal)) return 'address.phone must be 10 to 15 digits';
 
   const invalidItem = items.find(
     (item) =>

@@ -41,6 +41,35 @@ test('buildStripeLineItems includes delivery', () => {
 test('validateOrderRequest requires address and items', () => {
   const error = validateOrderRequest({ items: [], address: null });
   assert.equal(error, 'items is required');
+
+  const baseAddress = {
+    firstName: 'Aarav',
+    lastName: 'Sharma',
+    street: '12 MG Road',
+    city: 'Bengaluru',
+    state: 'Karnataka',
+    country: 'India',
+    zipcode: '560001',
+    phone: '9876543210',
+  };
+  const validItems = [{ _id: 'p1', size: 'M', quantity: 1 }];
+
+  assert.equal(validateOrderRequest({ items: validItems, address: baseAddress }), null);
+  assert.match(
+    validateOrderRequest({ items: validItems, address: { ...baseAddress, phone: '123' } }),
+    /phone/,
+  );
+  assert.match(
+    validateOrderRequest({
+      items: validItems,
+      address: { ...baseAddress, phone: '999999999999999999' },
+    }),
+    /phone/,
+  );
+  assert.match(
+    validateOrderRequest({ items: validItems, address: { ...baseAddress, zipcode: '1' } }),
+    /zipcode/,
+  );
 });
 
 test('appendStatusHistory adds an entry', () => {

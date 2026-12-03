@@ -92,7 +92,7 @@ const EyeBtn = ({ show, onToggle }) => (
 
 // Main component
 const Profile = () => {
-  const { backendUrl, token, navigate } = useContext(ShopContext);
+  const { backendUrl, token, setToken, navigate } = useContext(ShopContext);
 
   const [loading, setLoading] = useState(true);
   const [profile, setProfile] = useState(null);
@@ -240,6 +240,7 @@ const Profile = () => {
         { headers: { token } },
       );
       if (data.success) {
+        if (data.token) setToken(data.token);
         toast.success('Password updated.');
         setPw({ current: '', next: '', confirm: '' });
       } else toast.error(data.message || 'Unable to update password.');
@@ -261,7 +262,11 @@ const Profile = () => {
         newsletterStatus === 'subscribed'
           ? '/api/newsletter/unsubscribe'
           : '/api/newsletter/subscribe';
-      const { data } = await axios.post(`${base}${endpoint}`, { email });
+      const { data } = await axios.post(
+        `${base}${endpoint}`,
+        { email },
+        token ? { headers: { token } } : undefined,
+      );
       if (data.success) {
         const next = newsletterStatus === 'subscribed' ? 'unsubscribed' : 'subscribed';
         setNewsletterStatus(next);

@@ -1,8 +1,13 @@
 import { useState, useEffect, useRef } from 'react';
-import { assets } from '../assets/assets';
+import {
+  assets,
+  AboutIcon1,
+  AboutIcon2,
+  AboutIcon3,
+  AboutIcon4,
+} from '../assets/assets';
 import Title from '../components/Title';
 import NewsletterBox from '../components/NewsletterBox';
-import { AboutIcon1, AboutIcon2, AboutIcon3, AboutIcon4 } from '../assets/assets';
 
 /* tiny hook: fires once when element enters viewport */
 const useInView = (threshold = 0.15) => {

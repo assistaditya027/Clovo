@@ -1,5 +1,6 @@
 import { useContext, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import axios from 'axios';
 import { toast } from 'react-toastify';
 import { ShopContext } from '../context/ShopContext';
 
@@ -11,28 +12,46 @@ const normalizeRedirect = (value) => {
 };
 
 const OAuthCallback = () => {
-  const { setToken } = useContext(ShopContext);
+  const { setToken, backendUrl } = useContext(ShopContext);
   const location = useLocation();
   const navigate = useNavigate();
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
-    const token = params.get('token');
+    const code = params.get('code');
     const redirect = normalizeRedirect(params.get('redirect') || '/');
 
-    if (token) {
-      setToken(token);
-      try {
-        localStorage.setItem('token', token);
-      } catch {
-        // ignore storage errors
-      }
-      navigate(redirect, { replace: true });
-    } else {
+    if (!code) {
       toast.error('OAuth login failed. Please try again.');
       navigate('/login', { replace: true });
+      return;
     }
-  }, [location.search, navigate, setToken]);
+
+    let cancelled = false;
+    const apiBase = backendUrl ? backendUrl.replace(/\/+$/, '') : '';
+
+    axios
+      .post(`${apiBase}/api/user/oauth/exchange`, { code }, { withCredentials: true })
+      .then(({ data }) => {
+        if (cancelled) return;
+        if (data?.success && data?.token) {
+          setToken(data.token);
+          navigate(redirect, { replace: true });
+        } else {
+          toast.error('OAuth login failed. Please try again.');
+          navigate('/login', { replace: true });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        toast.error('OAuth login failed. Please try again.');
+        navigate('/login', { replace: true });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [location.search, navigate, setToken, backendUrl]);
 
   return (
     <div className="min-h-[60vh] flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">

@@ -77,6 +77,9 @@ orderSchema.index(
   { paymentOrderId: 1 },
   { unique: true, partialFilterExpression: { paymentOrderId: { $type: 'string', $ne: '' } } },
 );
+orderSchema.index({ userId: 1, date: -1 });
+orderSchema.index({ status: 1, payment: 1, date: 1 });
+orderSchema.index({ date: -1 });
 
 const orderModel = mongoose.models.order || mongoose.model('order', orderSchema);
 

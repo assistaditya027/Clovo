@@ -16,7 +16,6 @@ const ProductItem = ({ id, image, name, price, comparePrice }) => {
   const productComparePrice = Number(comparePrice) || 0;
   const hasDiscount = productComparePrice > productPrice;
   const discountPct = hasDiscount ? Math.round((1 - productPrice / productComparePrice) * 100) : 0;
-  const savings = hasDiscount ? productComparePrice - productPrice : 0;
 
   return (
     <div className="text-gray-700 dark:text-gray-200 cursor-pointer">

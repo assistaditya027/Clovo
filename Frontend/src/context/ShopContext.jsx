@@ -1,7 +1,9 @@
-import { createContext, useState, useEffect, useCallback, useMemo } from 'react';
+import { createContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { toast } from 'react-toastify';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
+
+axios.defaults.withCredentials = true;
 
 export const ShopContext = createContext();
 
@@ -49,6 +51,7 @@ const ShopContextProvider = (props) => {
   const [wishlist, setWishlist] = useState([]);
 
   const navigate = useNavigate();
+  const refreshPromiseRef = useRef(null);
   const productsById = useMemo(
     () => new Map(products.map((product) => [product._id, product])),
     [products],
@@ -95,7 +98,7 @@ const ShopContextProvider = (props) => {
 
   // WISHLIST FUNCTIONS
   // Toggle a product in/out of wishlist (syncs with backend)
-  const toggleWishlist = async (productId) => {
+  const toggleWishlist = useCallback(async (productId) => {
     try {
       if (token) {
         // If user is logged in, sync with backend
@@ -117,28 +120,27 @@ const ShopContextProvider = (props) => {
         }
       } else {
         // If not logged in, use localStorage
+        let nextAdded = false;
         setWishlist((prev) => {
-          const updated = prev.includes(productId)
-            ? prev.filter((id) => id !== productId)
-            : [...prev, productId];
+          const exists = prev.includes(productId);
+          nextAdded = !exists;
+          const updated = exists ? prev.filter((id) => id !== productId) : [...prev, productId];
           safeSet('wishlist', JSON.stringify(updated));
           return updated;
         });
-        toast.success(
-          wishlist.includes(productId) ? 'Removed from Wishlist' : 'Added to Wishlist'
-        );
+        toast.success(nextAdded ? 'Added to Wishlist' : 'Removed from Wishlist');
       }
     } catch (error) {
       console.warn(error);
       toast.error(error.message || 'Error updating wishlist');
     }
-  };
+  }, [apiBase, requestWithAuth, token]);
 
   // Check if a product is wishlisted
-  const isWishlisted = (productId) => wishlist.includes(productId);
+  const isWishlisted = useCallback((productId) => wishlist.includes(productId), [wishlist]);
 
   // Get wishlist count
-  const getWishlistCount = () => wishlist.length;
+  const getWishlistCount = useCallback(() => wishlist.length, [wishlist]);
 
   // Load wishlist from localStorage on mount
   useEffect(() => {
@@ -168,8 +170,8 @@ const ShopContextProvider = (props) => {
     }
   }, [apiBase]);
 
-  // CART FUNCTIONS (unchanged)
-  const addToCart = async (itemId, size) => {
+  // CART FUNCTIONS
+  const addToCart = useCallback(async (itemId, size) => {
     if (!size) {
       toast.error('Please Select a size');
       return;
@@ -198,9 +200,9 @@ const ShopContextProvider = (props) => {
         toast.error(error.message);
       }
     }
-  };
+  }, [apiBase, cartItems, requestWithAuth, token]);
 
-  const getCartCount = () => {
+  const getCartCount = useCallback(() => {
     let totalCount = 0;
     for (const items in cartItems) {
       for (const item in cartItems[items]) {
@@ -210,9 +212,9 @@ const ShopContextProvider = (props) => {
       }
     }
     return totalCount;
-  };
+  }, [cartItems]);
 
-  const updateQuantity = async (itemId, size, quantity) => {
+  const updateQuantity = useCallback(async (itemId, size, quantity) => {
     const cartData = structuredClone(cartItems);
     cartData[itemId][size] = quantity;
     setCartItems(cartData);
@@ -228,9 +230,9 @@ const ShopContextProvider = (props) => {
         toast.error(error.message);
       }
     }
-  };
+  }, [apiBase, cartItems, requestWithAuth, token]);
 
-  const getCartAmount = () => {
+  const getCartAmount = useCallback(() => {
     let totalAmount = 0;
     for (const items in cartItems) {
       const itemInfo = productsById.get(items);
@@ -246,7 +248,7 @@ const ShopContextProvider = (props) => {
       }
     }
     return totalAmount;
-  };
+  }, [cartItems, productsById]);
 
   const getProductsData = useCallback(async () => {
     try {
@@ -302,12 +304,76 @@ const ShopContextProvider = (props) => {
 
   useEffect(() => { getProductsData(); }, [getProductsData]);
 
+  // Clean up any legacy token from localStorage and silently restore in-memory session via HttpOnly cookie
   useEffect(() => {
-    if (!token) {
-      const storedToken = safeGet('token');
-      if (storedToken) setToken(storedToken);
+    try {
+      window.localStorage.removeItem('token');
+    } catch {
+      // ignore storage failures
     }
-  }, [token]);
+
+    let cancelled = false;
+    axios
+      .post(`${apiBase}/api/user/refresh`, {}, { withCredentials: true })
+      .then(({ data }) => {
+        if (!cancelled && data?.success && data?.token) {
+          setToken(data.token);
+        }
+      })
+      .catch(() => {
+        // No active refresh cookie; stay signed out
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase]);
+
+  // Automatically refresh short-lived access token on 401 and retry once
+  useEffect(() => {
+    const interceptorId = axios.interceptors.response.use(
+      (response) => response,
+      async (error) => {
+        const original = error?.config;
+        const url = String(original?.url || '');
+        const isAuthEndpoint =
+          url.includes('/api/user/login') ||
+          url.includes('/api/user/register') ||
+          url.includes('/api/user/refresh') ||
+          url.includes('/api/user/logout') ||
+          url.includes('/api/user/oauth/exchange') ||
+          url.includes('/api/user/admin/');
+
+        if (error?.response?.status !== 401 || !original || original._retry || isAuthEndpoint) {
+          return Promise.reject(error);
+        }
+
+        original._retry = true;
+        try {
+          if (!refreshPromiseRef.current) {
+            refreshPromiseRef.current = axios
+              .post(`${apiBase}/api/user/refresh`, {}, { withCredentials: true })
+              .then(({ data }) => (data?.success && data?.token ? data.token : null))
+              .finally(() => {
+                refreshPromiseRef.current = null;
+              });
+          }
+
+          const newToken = await refreshPromiseRef.current;
+          if (!newToken) return Promise.reject(error);
+
+          setToken(newToken);
+          original.headers = original.headers || {};
+          original.headers.token = newToken;
+          return axios(original);
+        } catch {
+          return Promise.reject(error);
+        }
+      },
+    );
+
+    return () => axios.interceptors.response.eject(interceptorId);
+  }, [apiBase]);
 
   useEffect(() => {
     if (token) {

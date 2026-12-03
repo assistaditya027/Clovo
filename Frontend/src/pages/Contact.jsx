@@ -1,8 +1,15 @@
 import { useState, useEffect, useRef } from 'react';
-import { assets } from '../assets/assets';
+import {
+  assets,
+  ContactIcon1,
+  ContactIcon2,
+  ContactIcon3,
+  ContactIcon4,
+  ContactIcon5,
+  ContactIcon6,
+} from '../assets/assets';
 import NewsletterBox from '../components/NewsletterBox';
 import Title from '../components/Title';
-import { ContactIcon1, ContactIcon2, ContactIcon3, ContactIcon4, ContactIcon5, ContactIcon6 } from '../assets/assets';
 
 /* inview hook */
 const useInView = (threshold = 0.15) => {

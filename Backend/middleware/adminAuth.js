@@ -1,29 +1,60 @@
-import jwt from 'jsonwebtoken';
+import { verifyAccessToken } from '../utils/jwt.js';
+import { getUserAuthState, isAccessTokenBlocked } from '../services/sessionStore.js';
+
+const extractToken = (req) =>
+  req.headers.token || req.headers.authorization?.replace(/^Bearer\s+/i, '');
+
+export const isVerifiedAdmin = async (req) => {
+  try {
+    const token = extractToken(req);
+    if (!token) return false;
+    const decoded = verifyAccessToken(token);
+    if (decoded.role !== 'admin') return false;
+    if (await isAccessTokenBlocked(decoded.jti)) return false;
+
+    const authState = await getUserAuthState(decoded.id);
+    if (authState?.missing) return false;
+    if (authState && (authState.role !== 'admin' || authState.tv !== (decoded.tv ?? 0))) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const adminAuth = async (req, res, next) => {
   try {
-    const token = req.headers.token || req.headers.authorization?.replace('Bearer ', '');
+    const token = extractToken(req);
 
     if (!token)
       return res.status(401).json({ success: false, message: 'Not authorised — please log in' });
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const email = typeof decoded === 'string' ? process.env.ADMIN_EMAIL : decoded?.email;
-    req.adminEmail = email || 'admin';
-
-    // Support both the legacy string payload and a proper { email } object payload
-    const isValid =
-      decoded === process.env.ADMIN_EMAIL + process.env.ADMIN_PASSWORD ||
-      decoded?.email === process.env.ADMIN_EMAIL;
-
-    if (!isValid)
+    const decoded = verifyAccessToken(token);
+    if (decoded.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'Not authorised — access denied' });
+    }
 
-    next();
+    if (await isAccessTokenBlocked(decoded.jti)) {
+      return res.status(401).json({ success: false, message: 'Session revoked — please log in again' });
+    }
+
+    const authState = await getUserAuthState(decoded.id);
+    if (authState?.missing || (authState && (authState.role !== 'admin' || authState.tv !== (decoded.tv ?? 0)))) {
+      return res.status(403).json({ success: false, message: 'Not authorised — access denied' });
+    }
+
+    req.userId = decoded.id;
+    req.adminEmail = decoded.email || 'admin';
+    req.tokenJti = decoded.jti;
+    req.tokenExp = decoded.exp;
+
+    return next();
   } catch (error) {
-    console.error('[adminAuth]', error.message);
     const message =
-      error.name === 'TokenExpiredError' ? 'Session expired — please log in again' : error.message;
+      error.name === 'TokenExpiredError'
+        ? 'Session expired — please log in again'
+        : 'Not authorised — please log in';
     return res.status(401).json({ success: false, message });
   }
 };
