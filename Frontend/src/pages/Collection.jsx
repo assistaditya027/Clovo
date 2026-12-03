@@ -280,6 +280,9 @@ const MobileProductCard = ({ item, wishlisted, onToggleWishlist, currency }) => 
   const comparePrice = Number(item.comparePrice) || 0;
   const hasDiscount = comparePrice > price;
   const discountPct = hasDiscount ? Math.round((1 - price / comparePrice) * 100) : 0;
+  const primaryImage = Array.isArray(item.image) ? item.image[0] : item.image;
+  const imageSrc = transformCloudinaryUrl(primaryImage, { width: 480 });
+  const imageSrcSet = buildCloudinarySrcSet(primaryImage, [240, 360, 480, 640], { crop: 'fill' });
 
   return (
     <Link
@@ -289,8 +292,12 @@ const MobileProductCard = ({ item, wishlisted, onToggleWishlist, currency }) => 
     >
       <div className="relative aspect-[3/4] overflow-hidden bg-gray-50 dark:bg-gray-800">
         <img
-          src={Array.isArray(item.image) ? item.image[0] : item.image}
+          src={imageSrc}
+          srcSet={imageSrcSet}
+          sizes="46vw"
           alt={item.name}
+          loading="lazy"
+          decoding="async"
           className="w-full h-full object-cover"
         />
         {hasDiscount && (
@@ -325,6 +332,18 @@ const MobileProductCard = ({ item, wishlisted, onToggleWishlist, currency }) => 
 // MAIN COLLECTION PAGE
 const Collection = () => {
   const { products, search, showSearch, wishlist, toggleWishlist, currency } = useContext(ShopContext);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const update = (e) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
 
   const [showFilter, setShowFilter] = useState(true);
   const [showMobileFilter, setShowMobileFilter] = useState(false);
@@ -413,8 +432,9 @@ const Collection = () => {
 
   return (
     <>
-      {/* MOBILE LAYOUT  (hidden on sm+) */}
-      <div className="block sm:hidden">
+      {isMobile ? (
+      /* MOBILE LAYOUT (< 640px) */
+      <div>
 
         {/* Sticky top bar */}
         <div className="sticky top-0 z-30 bg-white dark:bg-gray-950 border-b border-gray-100 dark:border-gray-800 px-4 py-2.5 flex items-center gap-2">
@@ -563,9 +583,9 @@ const Collection = () => {
           toggle={toggle}
         />
       </div>
-
-      {/* DESKTOP LAYOUT */}
-      <div className="hidden sm:flex flex-row gap-6 sm:gap-10 pt-6 sm:pt-10 border-t border-gray-100 dark:border-gray-800">
+      ) : (
+      /* DESKTOP LAYOUT (>= 640px) */
+      <div className="flex flex-row gap-6 sm:gap-10 pt-6 sm:pt-10 border-t border-gray-100 dark:border-gray-800">
 
         {/* Filter Sidebar */}
         <div className={`transition-all duration-300 ease-in-out flex-shrink-0 ${showFilter ? 'sm:w-60 md:w-64' : 'sm:w-10 md:w-12'}`}>
@@ -788,6 +808,7 @@ const Collection = () => {
           )}
         </div>
       </div>
+      )}
 
       <style>{`.overflow-x-auto::-webkit-scrollbar { display: none; }`}</style>
     </>
